@@ -418,6 +418,7 @@ def test_ros_image_and_calibration_share_capture_time(sim_node_module, monkeypat
   node = SimpleNamespace(
     _running=True,
     _front_camera_config=config,
+    _optics={},
     _front_camera_optical_frame="test/camera_optical",
     context=context,
     front_image_pub=SimpleNamespace(publish=images.append),
@@ -432,9 +433,17 @@ def test_ros_image_and_calibration_share_capture_time(sim_node_module, monkeypat
   assert image.header == info.header
   assert image.header.frame_id == "test/camera_optical"
   assert (image.header.stamp.sec, image.header.stamp.nanosec) == (12, 125000000)
-  assert (image.width, image.height, image.encoding, image.step) == (6, 4, "rgb8", 18)
-  assert bytes(image.data) == rgb.tobytes()
+  assert (image.width, image.height, image.encoding, image.step) == (6, 4, "bgr8", 18)
+  assert bytes(image.data) == rgb[..., ::-1].tobytes()
   assert image.is_bigendian == 0
+  node.back_image_pub = SimpleNamespace(publish=images.append)
+  node.back_info_pub = SimpleNamespace(publish=calibration.append)
+  sim_node_module.B2MujocoSim._publish_back_camera(node, rgb, 12.25)
+  assert len(images) == len(calibration) == 2
+  assert images[1].header == calibration[1].header
+  assert images[1].header.frame_id == "r_oc_link"
+  assert images[1].encoding == "bgr8"
+  assert bytes(images[1].data) == rgb[..., ::-1].tobytes()
   assert (info.width, info.height, info.distortion_model) == (6, 4, "plumb_bob")
   np.testing.assert_array_equal(info.d, np.zeros(5))
   fx, fy, cx, cy = config.intrinsics
@@ -473,6 +482,7 @@ def test_static_camera_tf_chain_and_optical_axes(sim_node_module, enabled):
   node = SimpleNamespace(
     _front_camera_config=config,
     _front_camera_link="test/camera",
+    _back_camera_offset=front_camera.BACK_CAMERA_OFFSET if enabled else None,
     _front_camera_optical_frame="test/camera_optical",
     get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
     static_tf_broadcaster=SimpleNamespace(sendTransform=transforms_sent.append),
@@ -480,13 +490,20 @@ def test_static_camera_tf_chain_and_optical_axes(sim_node_module, enabled):
   sim_node_module.B2MujocoSim._publish_static_tf(node)
   assert len(transforms_sent) == 1
   transforms = transforms_sent[0]
-  assert len(transforms) == (3 if enabled else 1)
+  assert len(transforms) == (5 if enabled else 1)
   assert (transforms[0].header.frame_id, transforms[0].child_frame_id) == (
     "test/base", "test/lidar"
   )
   if not enabled:
     return
-  mount, optical = transforms[1:]
+  mount, optical, rear, rear_optical = transforms[1:]
+  assert (rear.header.frame_id, rear.child_frame_id) == ("test/base", "b2/back_camera_link")
+  assert (rear_optical.header.frame_id, rear_optical.child_frame_id) == (
+    "b2/back_camera_link", "r_oc_link")
+  assert (rear.transform.rotation.z, rear.transform.rotation.w) == (1., 0.)
+  assert rear_optical.transform.rotation == optical.transform.rotation
+  pos = rear.transform.translation
+  np.testing.assert_array_equal((pos.x, pos.y, pos.z), front_camera.BACK_CAMERA_OFFSET)
   assert (mount.header.frame_id, mount.child_frame_id) == ("test/base", "test/camera")
   assert (optical.header.frame_id, optical.child_frame_id) == ("test/camera", "test/camera_optical")
   translation = mount.transform.translation
@@ -658,3 +675,43 @@ print('EGL projection and base-motion verified')
   if result.returncode == 77:
     pytest.skip(result.stdout.strip() or result.stderr.strip())
   assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_back_camera_uses_its_own_mount_and_only_renders_requested_side(monkeypatch):
+  config = FrontCameraConfig()
+  model = load_model(SCENE_FILE, config, back_offset=front_camera.BACK_CAMERA_OFFSET)
+  rear = model.camera(front_camera.BACK_CAMERA_NAME)
+  np.testing.assert_allclose(rear.pos, [-0.38451, 0, -0.023249])
+  rotation = np.empty(9)
+  mujoco.mju_quat2Mat(rotation, rear.quat)
+  # Right, up and forward in base coordinates.
+  np.testing.assert_allclose(rotation.reshape((3, 3)).T, [[0, 1, 0], [0, 0, 1], [1, 0, 0]])
+  calls = []
+  delivered = threading.Event()
+
+  class Renderer:
+    def __init__(self, *args, **kwargs):
+      pass
+
+    def update_scene(self, data, camera):
+      calls.append(camera)
+
+    def render(self):
+      return np.zeros((480, 640, 3), np.uint8)
+
+    def close(self):
+      pass
+
+  monkeypatch.setattr(mujoco, "Renderer", Renderer)
+  worker = LatestFrameRenderer(model, config, lambda *_: calls.append("front"),
+                               back_callback=lambda *_: delivered.set())
+  data = mujoco.MjData(model)
+  worker.start()
+  try:
+    worker.submit(data, front=False, back=False)
+    assert not delivered.wait(.05)
+    worker.submit(data, front=False, back=True)
+    assert delivered.wait(3)
+    assert calls == [front_camera.BACK_CAMERA_NAME]
+  finally:
+    worker.stop()

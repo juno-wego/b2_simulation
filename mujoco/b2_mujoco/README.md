@@ -333,3 +333,18 @@ SLAM이 루프 클로저를 걸 만한 구조(벽, 칸막이, 기둥, 상자)가
   학습됐다. 계단·경사는 범위 밖이다.
 - 안전을 위해 `max_lin_vel_x` 등 명령 클램프를 먼저 낮춘다.
 - 첫 시도는 반드시 로봇을 매단 상태에서 한다.
+
+## B2 전방·후방 카메라
+
+기존 실행 명령에 `front_camera:=true`를 지정하면 전방과 후방 카메라를 함께 사용할 수 있다.
+이미지 또는 카메라 정보를 구독한 방향만 렌더링한다. 한 작업 스레드가 최신 자세를 사용한다.
+
+| 방향 | 이미지 | 카메라 정보 | 광학 좌표계 |
+|---|---|---|---|
+| 전방 | `/b2/front_camera/image_raw` | `/b2/front_camera/camera_info` | `f_oc_link` |
+| 후방 | `/b2/back_camera/image_raw` | `/b2/back_camera/camera_info` | `r_oc_link` |
+
+이미지는 실기 드라이버와 같은 `bgr8`이고, 같은 시각의 `CameraInfo`와 짝을 이룬다.
+`b2_camera` 패키지의 전후방 보정 파일과 OpenCV를 사용할 수 있으면 각 어안 렌즈를 모사한다.
+기본 영상 크기는 보정 시 640×360이며, 보정 정보가 없으면 핀홀 모델을 사용한다.
+태그 검출에는 전방 핀홀 영상 `/b2/front_camera/image_rect`와 `/b2/front_camera/camera_info_rect`를 함께 사용한다.

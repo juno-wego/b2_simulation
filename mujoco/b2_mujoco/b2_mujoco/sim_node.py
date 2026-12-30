@@ -30,6 +30,7 @@ from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import (
+  qos_profile_sensor_data,
   QoSDurabilityPolicy,
   QoSHistoryPolicy,
   QoSProfile,
@@ -42,6 +43,9 @@ from unitree_go.msg import LowCmd, LowState
 
 from b2_mujoco.lidar import RaycastLidar
 from b2_mujoco.front_camera import (
+  BACK_CAMERA_OFFSET,
+  BACK_CAMERA_NAME,
+  CAMERA_NAME,
   FrontCameraConfig,
   LatestFrameRenderer,
   NOMINAL_CAMERA_OFFSET,
@@ -129,12 +133,16 @@ class B2MujocoSim(Node):
     self.declare_parameter("front_camera_image_topic", "/b2/front_camera/image_raw")
     self.declare_parameter("front_camera_info_topic", "/b2/front_camera/camera_info")
     self.declare_parameter("front_camera_link", "b2/front_camera_link")
-    self.declare_parameter("front_camera_optical_frame", "b2/front_camera_optical_frame")
+    self.declare_parameter("front_camera_optical_frame", "f_oc_link")
     self._front_camera_link = self.get_parameter("front_camera_link").value
     self._front_camera_optical_frame = self.get_parameter("front_camera_optical_frame").value
 
+    self.declare_parameter("back_camera_offset", list(BACK_CAMERA_OFFSET))
+    self._back_camera_offset = None
+    self._optics = {}
     self._front_camera_config = None
     if self.get_parameter("front_camera_enabled").value:
+      self._back_camera_offset = tuple(self.get_parameter("back_camera_offset").value)
       self._front_camera_config = FrontCameraConfig(
         width=self.get_parameter("front_camera_width").value,
         height=self.get_parameter("front_camera_height").value,
@@ -144,7 +152,7 @@ class B2MujocoSim(Node):
       )
 
     scene_file = self.get_parameter("scene_file").value
-    self.model = load_model(scene_file, self._front_camera_config)
+    self.model = load_model(scene_file, self._front_camera_config, back_offset=self._back_camera_offset)
     self.data = mujoco.MjData(self.model)
     self.dt = float(self.model.opt.timestep)
     if self._front_camera_config is not None and self._front_camera_config.rate_hz > 1.0 / self.dt:
@@ -216,13 +224,25 @@ class B2MujocoSim(Node):
     self._front_camera_capture_enabled = self._front_camera_config is not None
     if self._front_camera_config is not None:
       self.front_image_pub = self.create_publisher(
-        Image, self.get_parameter("front_camera_image_topic").value, sensor_qos
+        Image, self.get_parameter("front_camera_image_topic").value, qos_profile_sensor_data
       )
       self.front_info_pub = self.create_publisher(
-        CameraInfo, self.get_parameter("front_camera_info_topic").value, sensor_qos
+        CameraInfo, self.get_parameter("front_camera_info_topic").value, qos_profile_sensor_data
       )
+      self.back_image_pub = self.create_publisher(Image, "/b2/back_camera/image_raw", qos_profile_sensor_data)
+      self.back_info_pub = self.create_publisher(CameraInfo, "/b2/back_camera/camera_info", qos_profile_sensor_data)
+      self.rect_image_pub = self.create_publisher(Image, "/b2/front_camera/image_rect", qos_profile_sensor_data)
+      self.rect_info_pub = self.create_publisher(CameraInfo, "/b2/front_camera/camera_info_rect", qos_profile_sensor_data)
+      from b2_mujoco.camera_optics import load_optics
+      for side, name in (("front", CAMERA_NAME), ("back", BACK_CAMERA_NAME)):
+        try:
+          self._optics[name] = load_optics(side, self._front_camera_config)
+        except (ImportError, OSError, LookupError, ValueError, TypeError) as exc:
+          self.get_logger().warning(f"{side} camera uses ideal intrinsics: {exc}")
       self._front_camera_renderer = LatestFrameRenderer(
-        self.model, self._front_camera_config, self._publish_front_camera
+        self.model, self._front_camera_config, self._publish_front_camera,
+        back_callback=self._publish_back_camera, rect_callback=self._publish_rect_camera,
+        optics=self._optics,
       )
     self.joint_pub = self.create_publisher(
       JointState, self.get_parameter("joint_state_topic").value, sensor_qos
@@ -282,8 +302,7 @@ class B2MujocoSim(Node):
       if self._front_camera_renderer is not None:
         self._front_camera_renderer.start()
         self.get_logger().info(
-          f"Front camera enabled: {self._front_camera_config.width}x"
-          f"{self._front_camera_config.height} @ {self._front_camera_config.rate_hz:g} Hz, "
+          f"B2 front/back cameras enabled on demand at {self._front_camera_config.rate_hz:g} Hz, "
           f"frame={self._front_camera_optical_frame}"
         )
       if self.get_parameter("viewer").value:
@@ -391,9 +410,32 @@ class B2MujocoSim(Node):
       optical.transform.rotation.z = z
       optical.transform.rotation.w = w
       transforms.append(optical)
+      if self._back_camera_offset is not None:
+        rear = TransformStamped()
+        rear.header = mount.header
+        rear.child_frame_id = "b2/back_camera_link"
+        pos = rear.transform.translation
+        pos.x, pos.y, pos.z = self._back_camera_offset
+        rear.transform.rotation.z = 1.0
+        rear.transform.rotation.w = 0.0
+        rear_optical = TransformStamped()
+        rear_optical.header.stamp = tf.header.stamp
+        rear_optical.header.frame_id = rear.child_frame_id
+        rear_optical.child_frame_id = "r_oc_link"
+        rear_optical.transform.rotation = optical.transform.rotation
+        transforms.extend((rear, rear_optical))
     self.static_tf_broadcaster.sendTransform(transforms)
 
   def _publish_front_camera(self, rgb: np.ndarray, sim_time: float) -> None:
+    B2MujocoSim._publish_camera(self, rgb, sim_time, back=False)
+
+  def _publish_back_camera(self, rgb: np.ndarray, sim_time: float) -> None:
+    B2MujocoSim._publish_camera(self, rgb, sim_time, back=True)
+
+  def _publish_rect_camera(self, rgb: np.ndarray, sim_time: float) -> None:
+    B2MujocoSim._publish_camera(self, rgb, sim_time, back=False, rect=True)
+
+  def _publish_camera(self, rgb: np.ndarray, sim_time: float, *, back: bool, rect: bool = False) -> None:
     """Publish a matched pair stamped at snapshot capture, not render finish."""
     if not self._running or not rclpy.ok(context=self.context):
       return
@@ -403,26 +445,32 @@ class B2MujocoSim(Node):
     stamp.nanosec = int((sim_time - stamp.sec) * 1e9)
     image = Image()
     image.header.stamp = stamp
-    image.header.frame_id = self._front_camera_optical_frame
-    image.height = config.height
-    image.width = config.width
-    image.encoding = "rgb8"
+    image.header.frame_id = "r_oc_link" if back else self._front_camera_optical_frame
+    image.height, image.width = rgb.shape[:2]
+    image.encoding = "bgr8"
     image.is_bigendian = False
-    image.step = config.width * 3
-    image.data = np.ascontiguousarray(rgb).tobytes()
+    image.step = image.width * 3
+    image.data = np.ascontiguousarray(rgb[..., ::-1]).tobytes()
 
     fx, fy, cx, cy = config.intrinsics
     info = CameraInfo()
     info.header = image.header
-    info.height = config.height
-    info.width = config.width
+    info.height, info.width = image.height, image.width
     info.distortion_model = "plumb_bob"
     info.d = [0.0] * 5
     info.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
     info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     info.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
-    self.front_image_pub.publish(image)
-    self.front_info_pub.publish(info)
+    if rect:
+      image_pub, info_pub = self.rect_image_pub, self.rect_info_pub
+    else:
+      lens = self._optics.get(BACK_CAMERA_NAME if back else CAMERA_NAME)
+      if lens:
+        lens.set_calibration(info)
+      image_pub, info_pub = ((self.back_image_pub, self.back_info_pub) if back else
+                             (self.front_image_pub, self.front_info_pub))
+    image_pub.publish(image)
+    info_pub.publish(info)
 
   def _on_low_cmd(self, msg: LowCmd) -> None:
     q = np.empty(NUM_MOTORS)
@@ -654,9 +702,15 @@ class B2MujocoSim(Node):
         try:
           # Only this physics thread copies the live state. The render worker
           # owns a separate MjData and replaces old pending frames, not queues.
-          self._front_camera_renderer.submit(self.data)
+          front = bool(self.front_image_pub.get_subscription_count() or
+                       self.front_info_pub.get_subscription_count())
+          back = bool(self.back_image_pub.get_subscription_count() or
+                      self.back_info_pub.get_subscription_count())
+          rect = bool(self.rect_image_pub.get_subscription_count() or
+                      self.rect_info_pub.get_subscription_count())
+          self._front_camera_renderer.submit(self.data, front=front, back=back, rect=rect)
         except RuntimeError as exc:
-          self.get_logger().error(f"Front camera output disabled: {exc}")
+          self.get_logger().error(f"B2 camera output disabled: {exc}")
           self._front_camera_capture_enabled = False
         next_camera_time = float(self.data.time) + 1.0 / self._front_camera_config.rate_hz
       if self._viewer is not None and step % 4 == 0:

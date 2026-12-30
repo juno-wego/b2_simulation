@@ -78,7 +78,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "front_camera",
             default_value="false",
-            description="Publish the simulated front RGB camera and CameraInfo.",
+            description="Enable on-demand B2 front and rear cameras and a rectified front view.",
         ),
         DeclareLaunchArgument(
             "ground_truth_tf",

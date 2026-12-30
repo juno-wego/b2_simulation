@@ -1,7 +1,7 @@
-"""Optional ideal RGB camera and its latest-frame rendering worker.
+"""Optional B2 cameras and their shared latest-frame rendering worker.
 
-The camera is added to an in-memory model specification.  Its nominal mount is
-the B2 URDF's front camera position; its view faces base +X with base +Z up.
+The front and rear cameras are attached in memory at the B2 URDF mounts.
+They face base +X and -X respectively, with base +Z up.
 Rendering owns a private MjData and an OpenGL context on one worker thread.
 Only ``submit`` touches the physics data, synchronously on the physics thread.
 """
@@ -21,6 +21,9 @@ import mujoco
 import numpy as np
 
 CAMERA_NAME = "b2_front_camera"
+BACK_CAMERA_NAME = "b2_back_camera"
+# Nominal simulation mount in base_link. Not a hardware calibration.
+BACK_CAMERA_OFFSET = (-0.38451, 0.0, -0.023249)
 NOMINAL_CAMERA_OFFSET = (0.39079, 0.0, -0.013433)
 
 # Optical x is base -Y (right), optical y is base -Z (down), optical z is
@@ -88,8 +91,9 @@ class FrontCameraConfig:
 
 def load_model(
   scene_file: str | Path, config: FrontCameraConfig | None = None,
+  *, back_offset: tuple[float, float, float] | None = None,
 ) -> mujoco.MjModel:
-  """Load the original scene, optionally adding a front camera in memory."""
+  """Load the scene and optionally attach one or both cameras in memory."""
   if config is None:
     return mujoco.MjModel.from_xml_path(str(scene_file))
 
@@ -105,6 +109,14 @@ def load_model(
     quat=_CAMERA_QUATERNION_WXYZ,
     fovy=config.fovy_deg,
   )
+  if back_offset is not None:
+    if spec.camera(BACK_CAMERA_NAME) is not None:
+      raise ValueError(f"{scene_file} already contains camera '{BACK_CAMERA_NAME}'")
+    if len(back_offset) != 3 or not all(math.isfinite(v) for v in back_offset):
+      raise ValueError("back camera offset must contain three finite numbers")
+    # Yaw pi about base Z: look along -X, up +Z, image right +Y.
+    base.add_camera(name=BACK_CAMERA_NAME, pos=back_offset,
+                    quat=(0.5, 0.5, 0.5, 0.5), fovy=config.fovy_deg)
   # The scene's default buffer is 640x480.  Expand it only when needed; larger
   # requested images otherwise fail before the first frame is rendered.
   spec.visual.global_.offwidth = max(spec.visual.global_.offwidth, config.width)
@@ -118,6 +130,9 @@ class _FrameSnapshot:
   sim_time: float
   mocap_pos: np.ndarray
   mocap_quat: np.ndarray
+  front: bool
+  back: bool
+  rect: bool
 
 
 class LatestFrameRenderer:
@@ -132,12 +147,18 @@ class LatestFrameRenderer:
   def __init__(
     self, model: mujoco.MjModel, config: FrontCameraConfig,
     callback: Callable[[np.ndarray, float], None],
+    *, back_callback: Callable[[np.ndarray, float], None] | None = None,
+    rect_callback: Callable[[np.ndarray, float], None] | None = None,
+    optics=None,
   ) -> None:
     if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, CAMERA_NAME) < 0:
       raise ValueError(f"model has no '{CAMERA_NAME}' camera")
     self._model = model
     self._config = config
     self._callback = callback
+    self._back_callback = back_callback
+    self._rect_callback = rect_callback
+    self._optics = optics or {}
     self._condition = threading.Condition()
     self._ready = threading.Event()
     self._thread: threading.Thread | None = None
@@ -177,19 +198,26 @@ class LatestFrameRenderer:
       raise TimeoutError("front camera OpenGL initialization timed out")
     self.raise_if_failed()
 
-  def submit(self, data: mujoco.MjData) -> None:
+  def submit(self, data: mujoco.MjData, *, front: bool = True, back: bool = False,
+             rect: bool = False) -> None:
     """Copy a pose now, replacing any frame that has not begun rendering."""
     with self._condition:
       if self._error is not None:
         raise RuntimeError(f"front camera rendering failed: {self._error}") from self._error
       if self._stopping or self._thread is None or not self._ready.is_set():
         raise RuntimeError("front camera renderer is not running")
+      if not front and not back and not rect:
+        return
+      if rect and self._rect_callback is None:
+        raise ValueError("rectified camera not configured")
+      if back and self._back_callback is None:
+        raise ValueError("back camera not configured")
       qpos = data.qpos.copy()
       mocap_pos = data.mocap_pos.copy()
       mocap_quat = data.mocap_quat.copy()
       for array in (qpos, mocap_pos, mocap_quat):
         array.setflags(write=False)
-      self._latest = _FrameSnapshot(qpos, float(data.time), mocap_pos, mocap_quat)
+      self._latest = _FrameSnapshot(qpos, float(data.time), mocap_pos, mocap_quat, front, back, rect)
       self._condition.notify()
 
   def stop(self, timeout: float = 10.0) -> None:
@@ -236,12 +264,20 @@ class LatestFrameRenderer:
         data.mocap_pos[:] = frame.mocap_pos
         data.mocap_quat[:] = frame.mocap_quat
         mujoco.mj_forward(self._model, data)
-        renderer.update_scene(data, camera=CAMERA_NAME)
-        rgb = renderer.render()
-        with self._condition:
-          stopping = self._stopping
-        if not stopping:
-          self._callback(rgb, frame.sim_time)
+        for active, camera, callback in (
+          (frame.rect, CAMERA_NAME, self._rect_callback),
+          (frame.front, CAMERA_NAME, self._callback),
+          (frame.back, BACK_CAMERA_NAME, self._back_callback),
+        ):
+          if not active:
+            continue
+          renderer.update_scene(data, camera=camera)
+          lens = None if frame.rect and callback is self._rect_callback else self._optics.get(camera)
+          rgb = lens.render(renderer) if lens else renderer.render()
+          with self._condition:
+            if self._stopping:
+              return
+          callback(rgb, frame.sim_time)
     except BaseException as exc:
       self._record_error(exc)
     finally:
